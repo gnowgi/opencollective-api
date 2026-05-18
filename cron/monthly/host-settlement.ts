@@ -7,15 +7,17 @@ import moment from 'moment';
 import { QueryTypes } from 'sequelize';
 
 import activityType from '../../server/constants/activities';
+import { SupportedCurrency } from '../../server/constants/currencies';
 import expenseStatus from '../../server/constants/expense-status';
 import expenseTypes from '../../server/constants/expense-type';
 import PlatformConstants from '../../server/constants/platform';
 import { TransactionKind } from '../../server/constants/transaction-kind';
 import { getTransactionsCsvUrl } from '../../server/lib/csv';
 import { getFxRate } from '../../server/lib/currency';
-import { getPendingHostFeeShare, getPendingPlatformTips } from '../../server/lib/host-metrics';
+import { getPendingHostFeeShare } from '../../server/lib/host-metrics';
 import logger from '../../server/lib/logger';
 import { reportErrorToSentry } from '../../server/lib/sentry';
+import { getOcPlatformVendor } from '../../server/lib/transactions';
 import { parseToBoolean } from '../../server/lib/utils';
 import models, { Collective, ConnectedAccount, Expense, PaymentMethod, sequelize } from '../../server/models';
 import { ExpenseStatus, ExpenseType } from '../../server/models/Expense';
@@ -24,6 +26,35 @@ import { TransactionSettlementStatus } from '../../server/models/TransactionSett
 import { runCronJob } from '../utils';
 
 const json2csv = (data, opts = undefined) => new Parser(opts).parse(data);
+
+/**
+ * Sum `amountInHostCurrency` across transactions, converting each row from its own `hostCurrency`
+ * to `targetCurrency`. New-ledger PLATFORM_TIP credits are denominated in the platform currency
+ * (USD) even when they sit on a non-USD host's books, so summing them raw and treating the result
+ * as the host currency would invoice/transfer the USD cent amount. Legacy PLATFORM_TIP_DEBT credit
+ * rows are already in the host currency, so they pass through unchanged. Mirrors the
+ * `computeTotal` helper that the previous `getPendingPlatformTips` path used.
+ */
+async function sumInHostCurrency(transactions, targetCurrency: SupportedCurrency): Promise<number> {
+  const fxRates: Record<string, number> = {};
+  let total = 0;
+  for (const t of transactions) {
+    const value = t.amountInHostCurrency || 0;
+    if (!value) {
+      continue;
+    }
+    const fromCurrency: SupportedCurrency = t.hostCurrency || targetCurrency;
+    if (fromCurrency === targetCurrency) {
+      total += value;
+    } else {
+      if (fxRates[fromCurrency] === undefined) {
+        fxRates[fromCurrency] = await getFxRate(fromCurrency, targetCurrency);
+      }
+      total += Math.round(value * fxRates[fromCurrency]);
+    }
+  }
+  return total;
+}
 
 const today = moment.utc();
 
@@ -162,17 +193,17 @@ export async function run(baseDate: Date | moment.Moment = defaultDate): Promise
       continue;
     }
 
-    let pendingPlatformTips, pendingHostFeeShare;
-    if (!KIND || KIND === PLATFORM_TIP_DEBT) {
-      pendingPlatformTips = await getPendingPlatformTips(host, { status: ['OWED'], endDate });
-    }
+    // `pendingPlatformTips` is computed below from rows actually fetched (legacy PLATFORM_TIP_DEBT
+    // + new-ledger PLATFORM_TIP) rather than via a separate metrics query, to keep both code paths
+    // sourced from the same data and avoid double-counting.
+    let pendingHostFeeShare;
     if (!KIND || KIND === HOST_FEE_SHARE_DEBT) {
       pendingHostFeeShare = await getPendingHostFeeShare(host, { status: ['OWED'], endDate });
     }
 
     const plan = host.getLegacyPlan();
 
-    let items = [];
+    const items = [];
 
     const transactionsKinds = KIND ? [KIND] : [PLATFORM_TIP_DEBT, HOST_FEE_SHARE_DEBT];
 
@@ -194,6 +225,71 @@ export async function run(baseDate: Date | moment.Moment = defaultDate): Promise
         mapToModel: true, // pass true here if you have any mapped fields
       },
     );
+
+    // For hosts opted in to the new platform-tips ledger: each PLATFORM_TIP credit on the
+    // OC Platform vendor (host-scoped) carries its own TransactionSettlement row (kind=PLATFORM_TIP).
+    // The settlement cron picks up those in OWED status, writes a single PLATFORM_TIP_DEBT
+    // transfer pair to release the held funds onto the host's books, and lets the standard
+    // markTransactionsAsInvoiced flow flip the PLATFORM_TIP TS rows OWED -> INVOICED.
+    // The transfer itself is a pure balance-mover with no TS row of its own.
+    //
+    // We only stage the transfer here; it is written further down, alongside the settlement
+    // expense, so it stays in lockstep with markTransactionsAsInvoiced. Writing it here would
+    // leak a transfer on any later `continue` (below-threshold or the HOST_FEE_SHARE anomaly skip):
+    // the source TransactionSettlement rows would stay OWED, and the next run would transfer the
+    // same tips again, inflating the host and OC Platform vendor balances.
+    let platformTipsTransfer: { ocPlatformVendor: Collective; amountInHostCurrency: number } | null = null;
+    if (host.hasNewPlatformTipsLedger?.() && (!KIND || KIND === PLATFORM_TIP_DEBT)) {
+      const ocPlatformVendor = await getOcPlatformVendor();
+      const newTipTransactions = await sequelize.query(
+        `
+        SELECT t.*
+        FROM "Transactions" t
+        INNER JOIN "TransactionSettlements" ts
+          ON ts."TransactionGroup" = t."TransactionGroup" AND ts.kind = t.kind
+        WHERE t."CollectiveId" = :ocPlatformVendorId
+          AND t."HostCollectiveId" = :HostCollectiveId
+          AND t."kind" = 'PLATFORM_TIP'
+          AND t."type" = 'CREDIT'
+          AND t."deletedAt" IS NULL
+          AND ts."deletedAt" IS NULL
+          AND ts."status" = 'OWED'
+          AND t."createdAt" < :endDate
+        `,
+        {
+          replacements: { ocPlatformVendorId: ocPlatformVendor.id, HostCollectiveId: host.id, endDate },
+          model: models.Transaction,
+          mapToModel: true,
+        },
+      );
+      // PLATFORM_TIP credits are denominated in USD (platform currency); convert to host currency
+      // so the released transfer and the expense line item are sized in the host's own currency.
+      const uninvoicedAmount = await sumInHostCurrency(newTipTransactions, host.currency);
+      if (uninvoicedAmount > 0) {
+        // Queue the PLATFORM_TIP credits so they roll into the Platform Tips total below and get
+        // flipped OWED -> INVOICED by markTransactionsAsInvoiced once the expense is created.
+        transactions.push(...newTipTransactions);
+        // Stage (don't yet write) the OC Platform -> host transfer.
+        platformTipsTransfer = { ocPlatformVendor, amountInHostCurrency: uninvoicedAmount };
+        if (DRY) {
+          console.info(
+            `${host.name} (#${host.id}): new-flag tips owed = ${uninvoicedAmount / 100} ${host.currency} across ${newTipTransactions.length} PLATFORM_TIP row(s) (DRY, no transfer written)`,
+          );
+        }
+      }
+    }
+
+    // Compute the Platform Tips total locally from rows we just fetched (legacy + new-ledger),
+    // rather than via a separate metrics query, so both code paths source from the same data.
+    // Convert per row from each row's hostCurrency to the host currency: legacy PLATFORM_TIP_DEBT
+    // credits are already in host currency, but new-ledger PLATFORM_TIP credits are in USD.
+    const pendingPlatformTips =
+      !KIND || KIND === PLATFORM_TIP_DEBT
+        ? await sumInHostCurrency(
+            transactions.filter(t => t.kind === PLATFORM_TIP_DEBT || t.kind === TransactionKind.PLATFORM_TIP),
+            host.currency,
+          )
+        : 0;
 
     if (pendingPlatformTips) {
       items.push({
@@ -348,24 +444,52 @@ export async function run(baseDate: Date | moment.Moment = defaultDate): Promise
       console.debug(`PayoutMethod: ${payoutMethod.id} - ${payoutMethod.type}`);
       console.debug(`Items:\n${json2csv(items)}\n`);
     } else {
-      // Create the Expense
-      const expense = await models.Expense.create(expenseData);
+      // Create the settlement expense, release the new-ledger OC Platform -> host transfer (if any),
+      // and flip the source TransactionSettlement rows OWED -> INVOICED atomically. The transfer
+      // must be committed only together with the invoiced-state change: otherwise a partial failure
+      // would release the funds while leaving the rows OWED, and the next run would release them
+      // again, inflating the host and OC Platform vendor balances.
+      const expense = await sequelize.transaction(async dbTransaction => {
+        const createdExpense = await models.Expense.create(expenseData, { transaction: dbTransaction });
 
-      // Create Expense Items
-      items = items.map(i => ({
-        ...i,
-        ExpenseId: expense.id,
-        CreatedByUserId: PlatformConstants.PlatformUserId,
-      }));
-      await models.ExpenseItem.bulkCreate(items);
+        const expenseItems = items.map(i => ({
+          ...i,
+          ExpenseId: createdExpense.id,
+          CreatedByUserId: PlatformConstants.PlatformUserId,
+        }));
+        await models.ExpenseItem.bulkCreate(expenseItems, { transaction: dbTransaction });
 
-      // Attach CSV
+        // New-ledger hosts: release the held funds from the OC Platform vendor onto the host's
+        // books so the host can pay this settlement expense.
+        if (platformTipsTransfer) {
+          await models.Transaction.createPlatformTipSettlementTransfer(
+            {
+              host,
+              ocPlatformVendor: platformTipsTransfer.ocPlatformVendor,
+              amountInHostCurrency: platformTipsTransfer.amountInHostCurrency,
+              hostCurrency: host.currency,
+            },
+            { sequelizeTransaction: dbTransaction },
+          );
+        }
+
+        // Mark transactions as invoiced
+        await models.TransactionSettlement.markTransactionsAsInvoiced(transactions, createdExpense.id, {
+          transaction: dbTransaction,
+        });
+
+        return createdExpense;
+      });
+
+      // Attach CSV (external S3 call, kept out of the DB transaction). Use the kinds actually
+      // present in `transactions` so that new-flag PLATFORM_TIP source rows are included alongside
+      // legacy *_DEBT rows.
       const csvUrl = getTransactionsCsvUrl('transactions', host, {
         startDate: moment(min(transactions.map(t => t.createdAt)))
           .startOf('month')
           .toDate(),
         endDate,
-        kind: transactionsKinds,
+        kind: uniq(transactions.map(t => t.kind)),
         add: ['orderLegacyId'],
       });
       if (csvUrl) {
@@ -375,9 +499,6 @@ export async function run(baseDate: Date | moment.Moment = defaultDate): Promise
           CreatedByUserId: PlatformConstants.PlatformUserId,
         });
       }
-
-      // Mark transactions as invoiced
-      await models.TransactionSettlement.markTransactionsAsInvoiced(transactions, expense.id);
 
       const platformUser = await models.User.findByPk(PlatformConstants.PlatformUserId);
 

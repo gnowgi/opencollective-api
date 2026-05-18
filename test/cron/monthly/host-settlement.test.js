@@ -651,4 +651,325 @@ describe('cron/monthly/host-settlement', () => {
       }
     });
   });
+
+  describe('NEW_PLATFORM_TIPS_LEDGER host', () => {
+    let newLedgerHost, ocPlatformVendor, platformTipCredit, settlementExpense;
+
+    before(async () => {
+      await utils.resetTestDB();
+      await utils.seedDefaultVendors();
+
+      const platformUser = await fakeUser({ id: PlatformConstants.PlatformUserId }, { slug: 'ofitech-admin' });
+      const oc = await fakeHost({
+        id: PlatformConstants.PlatformCollectiveId,
+        slug: randStr('platform-'),
+        CreatedByUserId: platformUser.id,
+      });
+      await fakeConnectedAccount({ CollectiveId: oc.id, service: 'stripe' });
+      // The cron requires a USD BANK_ACCOUNT payout method on the platform org.
+      await fakePayoutMethod({
+        CollectiveId: oc.id,
+        type: 'BANK_ACCOUNT',
+        data: { details: {}, type: 'IBAN', accountHolderName: 'OpenCollective Inc.', currency: 'USD' },
+      });
+
+      await sequelize.query(`ALTER SEQUENCE "Groups_id_seq" RESTART WITH 2000`);
+      await sequelize.query(`ALTER SEQUENCE "Users_id_seq" RESTART WITH 50`);
+
+      ocPlatformVendor = await models.Collective.findBySlug('oc-platform');
+      expect(ocPlatformVendor, 'seedDefaultVendors should create oc-platform').to.exist;
+
+      const hostAdmin = await fakeUser();
+      newLedgerHost = await fakeHost({
+        name: 'new-ledger-host',
+        currency: 'USD',
+        plan: 'grow-plan-2021',
+        admin: hostAdmin,
+        settings: { newPlatformTipsLedger: true },
+      });
+      await fakeConnectedAccount({ CollectiveId: newLedgerHost.id, service: 'transferwise' });
+
+      const collective = await fakeCollective({ HostCollectiveId: newLedgerHost.id, currency: 'USD' });
+
+      // Drive a contribution with a tip through markAsPaid so the full createPlatformTipTransactions
+      // path runs (writes PLATFORM_TIP on OC Platform vendor + TransactionSettlement OWED).
+      const clock = useFakeTimers({ now: lastMonth.toDate(), toFake: ['Date'] });
+      const order = await fakeOrder({
+        description: 'Contribution with $50 tip on new-ledger host',
+        CollectiveId: collective.id,
+        currency: 'USD',
+        status: 'PENDING',
+        platformTipAmount: 5000,
+        totalAmount: 15000,
+      });
+      await order.markAsPaid(hostAdmin);
+      clock.restore();
+
+      platformTipCredit = await models.Transaction.findOne({
+        where: {
+          HostCollectiveId: newLedgerHost.id,
+          CollectiveId: ocPlatformVendor.id,
+          kind: TransactionKind.PLATFORM_TIP,
+          type: 'CREDIT',
+        },
+      });
+      expect(platformTipCredit, 'PLATFORM_TIP credit should be written on OC Platform vendor').to.exist;
+      expect(platformTipCredit.amountInHostCurrency).to.equal(5000);
+
+      const initialTs = await models.TransactionSettlement.getByTransaction(platformTipCredit);
+      expect(initialTs).to.have.property('status', 'OWED');
+
+      await invoicePlatformFees();
+
+      const settlementExpenses = await newLedgerHost.getExpenses();
+      expect(settlementExpenses, 'cron should have created exactly one SETTLEMENT expense').to.have.length(1);
+      settlementExpense = settlementExpenses[0];
+      settlementExpense.items = await settlementExpense.getItems();
+    });
+
+    after(async () => {
+      await utils.resetTestDB();
+    });
+
+    it('bills the platform tip exactly once (regression: prior code double-counted)', () => {
+      const platformTipsItem = settlementExpense.items.find(i => i.description === 'Platform Tips');
+      expect(platformTipsItem, 'expense should have a Platform Tips item').to.exist;
+      expect(platformTipsItem.amount).to.equal(5000);
+    });
+
+    it('writes a single PLATFORM_TIP_DEBT transfer pair releasing the funds to the host', async () => {
+      const transferTransactions = await models.Transaction.findAll({
+        where: { HostCollectiveId: newLedgerHost.id, kind: TransactionKind.PLATFORM_TIP_DEBT, isDebt: false },
+      });
+      expect(transferTransactions, 'one DEBIT/CREDIT pair').to.have.length(2);
+
+      const transferCredit = transferTransactions.find(t => t.type === 'CREDIT');
+      expect(transferCredit.CollectiveId).to.equal(newLedgerHost.id);
+      expect(transferCredit.FromCollectiveId).to.equal(ocPlatformVendor.id);
+      expect(transferCredit.amountInHostCurrency).to.equal(5000);
+
+      const transferDebit = transferTransactions.find(t => t.type === 'DEBIT');
+      expect(transferDebit.CollectiveId).to.equal(ocPlatformVendor.id);
+      expect(transferDebit.HostCollectiveId).to.equal(newLedgerHost.id);
+      expect(transferDebit.amountInHostCurrency).to.equal(-5000);
+    });
+
+    it('flips the PLATFORM_TIP TransactionSettlement from OWED to INVOICED', async () => {
+      const ts = await models.TransactionSettlement.getByTransaction(platformTipCredit);
+      expect(ts.status).to.equal('INVOICED');
+      expect(ts.ExpenseId).to.equal(settlementExpense.id);
+    });
+  });
+
+  describe('NEW_PLATFORM_TIPS_LEDGER host with non-USD currency', () => {
+    // A new-ledger PLATFORM_TIP credit lives on the host's ledger, so it is denominated in the
+    // host's currency (not the platform currency). For a EUR host collecting a 300€ tip the credit
+    // is recorded as 300€ directly — no EUR->USD->EUR round trip. The host is therefore billed
+    // exactly what it collected, and the OC Platform vendor balance for the host nets to zero once
+    // the tip is released at settlement.
+    let eurLedgerHost, ocPlatformVendor, platformTipCredit, settlementExpense;
+    const TIP_EUR = 300e2;
+
+    before(async () => {
+      await utils.resetTestDB();
+      await utils.seedDefaultVendors();
+
+      const platformUser = await fakeUser({ id: PlatformConstants.PlatformUserId }, { slug: 'ofitech-admin' });
+      const oc = await fakeHost({
+        id: PlatformConstants.PlatformCollectiveId,
+        slug: randStr('platform-'),
+        CreatedByUserId: platformUser.id,
+      });
+      await fakeConnectedAccount({ CollectiveId: oc.id, service: 'stripe' });
+      await fakePayoutMethod({
+        CollectiveId: oc.id,
+        type: 'BANK_ACCOUNT',
+        data: { details: {}, type: 'IBAN', accountHolderName: 'OpenCollective Inc.', currency: 'USD' },
+      });
+
+      await sequelize.query(`ALTER SEQUENCE "Groups_id_seq" RESTART WITH 3000`);
+      await sequelize.query(`ALTER SEQUENCE "Users_id_seq" RESTART WITH 80`);
+
+      ocPlatformVendor = await models.Collective.findBySlug('oc-platform');
+
+      const hostAdmin = await fakeUser();
+      eurLedgerHost = await fakeHost({
+        name: 'eur-ledger-host',
+        currency: 'EUR',
+        plan: 'grow-plan-2021',
+        admin: hostAdmin,
+        settings: { newPlatformTipsLedger: true },
+      });
+      await fakeConnectedAccount({ CollectiveId: eurLedgerHost.id, service: 'transferwise' });
+
+      const collective = await fakeCollective({ HostCollectiveId: eurLedgerHost.id, currency: 'EUR' });
+
+      const clock = useFakeTimers({ now: lastMonth.toDate(), toFake: ['Date'] });
+      const order = await fakeOrder({
+        description: 'EUR contribution with 300€ tip on new-ledger host',
+        CollectiveId: collective.id,
+        currency: 'EUR',
+        status: 'PENDING',
+        platformTipAmount: TIP_EUR,
+        totalAmount: 1300e2,
+      });
+      await order.markAsPaid(hostAdmin);
+      clock.restore();
+
+      platformTipCredit = await models.Transaction.findOne({
+        where: {
+          HostCollectiveId: eurLedgerHost.id,
+          CollectiveId: ocPlatformVendor.id,
+          kind: TransactionKind.PLATFORM_TIP,
+          type: 'CREDIT',
+        },
+      });
+      // The credit is on the host's ledger (HostCollectiveId = host, not null) and denominated in
+      // the host's currency (EUR), recorded directly with no platform-currency round trip.
+      expect(platformTipCredit.HostCollectiveId).to.equal(eurLedgerHost.id);
+      expect(platformTipCredit.hostCurrency).to.equal('EUR');
+      expect(platformTipCredit.amountInHostCurrency).to.equal(TIP_EUR);
+
+      await invoicePlatformFees();
+
+      const settlementExpenses = await eurLedgerHost.getExpenses();
+      expect(settlementExpenses, 'cron should have created exactly one SETTLEMENT expense').to.have.length(1);
+      settlementExpense = settlementExpenses[0];
+      settlementExpense.items = await settlementExpense.getItems();
+    });
+
+    after(async () => {
+      await utils.resetTestDB();
+    });
+
+    it('bills the Platform Tips item for exactly the collected tip, in the host currency', () => {
+      expect(settlementExpense.currency).to.equal('EUR');
+      const platformTipsItem = settlementExpense.items.find(i => i.description === 'Platform Tips');
+      expect(platformTipsItem, 'expense should have a Platform Tips item').to.exist;
+      expect(platformTipsItem.currency).to.equal('EUR');
+      expect(platformTipsItem.amount).to.equal(TIP_EUR); // exactly what was collected — no round trip
+    });
+
+    it('releases the PLATFORM_TIP_DEBT transfer in the host currency', async () => {
+      const transferTransactions = await models.Transaction.findAll({
+        where: { HostCollectiveId: eurLedgerHost.id, kind: TransactionKind.PLATFORM_TIP_DEBT, isDebt: false },
+      });
+      expect(transferTransactions, 'one DEBIT/CREDIT pair').to.have.length(2);
+
+      const transferCredit = transferTransactions.find(t => t.type === 'CREDIT');
+      expect(transferCredit.CollectiveId).to.equal(eurLedgerHost.id);
+      expect(transferCredit.hostCurrency).to.equal('EUR');
+      expect(transferCredit.amountInHostCurrency).to.equal(TIP_EUR);
+
+      const transferDebit = transferTransactions.find(t => t.type === 'DEBIT');
+      expect(transferDebit.CollectiveId).to.equal(ocPlatformVendor.id);
+      expect(transferDebit.amountInHostCurrency).to.equal(-TIP_EUR);
+    });
+
+    it('nets the OC Platform vendor balance for the host to zero after settlement', async () => {
+      // Held-tip credit (+) and release transfer (-) are both in the host currency, so the host's
+      // slice of the OC Platform vendor ledger returns to zero once the tip settles.
+      const vendorRows = await models.Transaction.findAll({
+        where: { CollectiveId: ocPlatformVendor.id, HostCollectiveId: eurLedgerHost.id },
+      });
+      const balance = vendorRows.reduce((sum, t) => sum + t.amountInHostCurrency, 0);
+      expect(balance).to.equal(0);
+    });
+  });
+
+  describe('NEW_PLATFORM_TIPS_LEDGER host below the settlement threshold', () => {
+    // Regression: the OC Platform -> host transfer must only be written when the settlement expense
+    // is actually created. If the run is skipped (here because totalAmountChargedInUsd <
+    // MIN_AMOUNT_USD), no transfer may be written and the source PLATFORM_TIP TransactionSettlement
+    // rows must stay OWED, otherwise every subsequent run would transfer the same tips again and
+    // inflate the host / OC Platform vendor balances.
+    let belowThresholdHost, ocPlatformVendor, platformTipCredit;
+    const SMALL_TIP = 300; // $3, well under the $10 minimum
+
+    const transferRows = () =>
+      models.Transaction.findAll({
+        where: { HostCollectiveId: belowThresholdHost.id, kind: TransactionKind.PLATFORM_TIP_DEBT, isDebt: false },
+      });
+
+    before(async () => {
+      await utils.resetTestDB();
+      await utils.seedDefaultVendors();
+
+      const platformUser = await fakeUser({ id: PlatformConstants.PlatformUserId }, { slug: 'ofitech-admin' });
+      const oc = await fakeHost({
+        id: PlatformConstants.PlatformCollectiveId,
+        slug: randStr('platform-'),
+        CreatedByUserId: platformUser.id,
+      });
+      await fakeConnectedAccount({ CollectiveId: oc.id, service: 'stripe' });
+      await fakePayoutMethod({
+        CollectiveId: oc.id,
+        type: 'BANK_ACCOUNT',
+        data: { details: {}, type: 'IBAN', accountHolderName: 'OpenCollective Inc.', currency: 'USD' },
+      });
+
+      await sequelize.query(`ALTER SEQUENCE "Groups_id_seq" RESTART WITH 4000`);
+      await sequelize.query(`ALTER SEQUENCE "Users_id_seq" RESTART WITH 110`);
+
+      ocPlatformVendor = await models.Collective.findBySlug('oc-platform');
+
+      const hostAdmin = await fakeUser();
+      belowThresholdHost = await fakeHost({
+        name: 'below-threshold-ledger-host',
+        currency: 'USD',
+        plan: 'grow-plan-2021',
+        admin: hostAdmin,
+        settings: { newPlatformTipsLedger: true },
+      });
+      await fakeConnectedAccount({ CollectiveId: belowThresholdHost.id, service: 'transferwise' });
+
+      const collective = await fakeCollective({ HostCollectiveId: belowThresholdHost.id, currency: 'USD' });
+
+      const clock = useFakeTimers({ now: lastMonth.toDate(), toFake: ['Date'] });
+      const order = await fakeOrder({
+        description: 'Contribution with a $3 tip on new-ledger host',
+        CollectiveId: collective.id,
+        currency: 'USD',
+        status: 'PENDING',
+        platformTipAmount: SMALL_TIP,
+        totalAmount: 5000,
+      });
+      await order.markAsPaid(hostAdmin);
+      clock.restore();
+
+      platformTipCredit = await models.Transaction.findOne({
+        where: {
+          HostCollectiveId: belowThresholdHost.id,
+          CollectiveId: ocPlatformVendor.id,
+          kind: TransactionKind.PLATFORM_TIP,
+          type: 'CREDIT',
+        },
+      });
+      expect(platformTipCredit, 'PLATFORM_TIP credit should be written on OC Platform vendor').to.exist;
+    });
+
+    after(async () => {
+      await utils.resetTestDB();
+    });
+
+    it('does not write the transfer and leaves the TransactionSettlement OWED when skipped', async () => {
+      await invoicePlatformFees();
+
+      expect(await belowThresholdHost.getExpenses(), 'no settlement expense below threshold').to.have.length(0);
+      expect(await transferRows(), 'no PLATFORM_TIP_DEBT transfer written below threshold').to.have.length(0);
+      const ts = await models.TransactionSettlement.getByTransaction(platformTipCredit);
+      expect(ts.status, 'source tip stays OWED so it is retried later').to.equal('OWED');
+    });
+
+    it('does not accumulate a new transfer on each subsequent skipped run', async () => {
+      // The bug wrote a transfer before deciding to skip, so a second run would transfer the same
+      // tip again. With the fix, repeated below-threshold runs are idempotent: still zero transfers.
+      await invoicePlatformFees();
+      await invoicePlatformFees();
+
+      expect(await transferRows(), 'still no transfer after repeated skipped runs').to.have.length(0);
+      const ts = await models.TransactionSettlement.getByTransaction(platformTipCredit);
+      expect(ts.status).to.equal('OWED');
+    });
+  });
 });
