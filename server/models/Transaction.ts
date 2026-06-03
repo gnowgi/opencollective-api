@@ -64,6 +64,9 @@ export const MERCHANT_ID_PATHS = {
     'data.token', // privacyId
     'data.transaction.id', // stripeVirtualCardId
   ],
+  // NOTE: PLATFORM_TIP & APPLICATION_FEE don't store a merchant id on their own row; their
+  // merchantId is resolved at query time from the related CONTRIBUTION (see the GraphQL resolver
+  // in interface/Transaction.js), mirroring how HOST_FEE_SHARE works.
 } as const;
 
 const debug = debugLib('models:Transaction');
