@@ -4,6 +4,7 @@ export enum PAYMENT_METHOD_SERVICE {
   OPENCOLLECTIVE = 'opencollective',
   THEGIVINGBLOCK = 'thegivingblock', // @deprecated
   WISE = 'wise',
+  RAZORPAY = 'razorpay', // India Collective fork: UPI / Indian rails via Razorpay
 }
 
 export const PAYMENT_METHOD_SERVICES = Object.values(PAYMENT_METHOD_SERVICE);
@@ -31,6 +32,7 @@ export enum PAYMENT_METHOD_TYPE {
   PAYOUT = 'payout',
   VIRTUAL_CARD = 'virtual_card',
   SWISH = 'swish',
+  UPI = 'upi', // India Collective fork: Unified Payments Interface
 }
 
 export const PAYMENT_METHOD_TYPES = Object.values(PAYMENT_METHOD_TYPE);

@@ -271,6 +271,21 @@ const transactionFieldsDefinition = () => ({
   isInReview: {
     type: GraphQLBoolean,
   },
+  isInKind: {
+    type: GraphQLBoolean,
+    description:
+      'India Collective: true if this is a non-monetary (in-kind / volunteer-time) contribution recorded at a notional value',
+    resolve(transaction) {
+      return Boolean(transaction.data?.inKind);
+    },
+  },
+  inKindCategory: {
+    type: GraphQLString,
+    description: "India Collective: 'goods' or 'time' for in-kind contributions, otherwise null",
+    resolve(transaction) {
+      return transaction.data?.inKind?.category || null;
+    },
+  },
   paymentMethod: {
     type: GraphQLPaymentMethod,
   },

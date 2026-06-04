@@ -232,7 +232,7 @@ export async function createCollectiveFromGithub(_, args, req) {
     if (existingCollective) {
       collectiveData.slug = `${collectiveData.slug}-${Math.floor(Math.random() * 1000 + 1)}`;
     }
-    collectiveData.currency = 'USD';
+    collectiveData.currency = 'INR'; // India Collective fork: INR-first
     collectiveData.CreatedByUserId = user.id;
     collectiveData.LastEditedByUserId = user.id;
     collective = await models.Collective.create(collectiveData);

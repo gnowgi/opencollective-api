@@ -96,6 +96,11 @@ const paymentMethodProvider: BasePaymentProviderService = {
         hostFeeSharePercent,
         tax: order.data?.tax,
         invoiceTemplate: options.invoiceTemplate,
+        // India Collective fork: non-monetary (in-kind / volunteer-time)
+        // contributions are recorded as ADDED_FUNDS with a notional INR value
+        // plus this descriptor, so the public ledger can show them as first-class
+        // social exchange (e.g. donated books, volunteer hours).
+        ...(order.data?.inKind ? { inKind: order.data.inKind } : {}),
       },
     };
 
